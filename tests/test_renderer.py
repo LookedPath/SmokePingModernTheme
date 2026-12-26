@@ -142,6 +142,50 @@ class RRDIntegrationTests(unittest.TestCase):
         self.render(self.params)
         self.assertEqual(len(list(self.cache.glob('*.png'))),2)
 
+    def test_expired_pair_rejects_token_and_is_regenerated(self):
+        import os
+        from urllib.parse import parse_qsl
+        _, data = self.render(self.params)
+        query = dict(parse_qsl(json.loads(data)['image_query']))
+        png = self.cache / (query['token']+'.png')
+        old = time.time() - 7200
+        os.utime(png, (old, old))
+        with self.assertRaises(renderer.RequestError) as error:
+            self.render(query)
+        self.assertEqual(error.exception.status, 404)
+        self.render(self.params)
+        self.assertGreater(png.stat().st_mtime, old)
+        self.assertEqual(self.render(query)[0], 'image/png')
+
+    def test_parallel_misses_coalesce_and_cached_png_does_not_wait(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Event
+        from urllib.parse import parse_qsl
+        _, data = self.render(self.params)
+        query = dict(parse_qsl(json.loads(data)['image_query']))
+        original = renderer.run
+        drawing, release = Event(), Event()
+        draws = []
+        def slow_graph(command):
+            if 'graphv' in command:
+                draws.append(command)
+                drawing.set()
+                if not release.wait(5):
+                    raise AssertionError('Cached PNG blocked behind graph generation')
+            return original(command)
+        params = dict(self.params, theme='dark')
+        with patch.object(renderer, 'catalog', return_value=self.config), patch.object(renderer, 'run', side_effect=slow_graph), ThreadPoolExecutor(3) as pool:
+            first = pool.submit(renderer.render, params, self.settings)
+            try:
+                self.assertTrue(drawing.wait(3))
+                second = pool.submit(renderer.render, params, self.settings)
+                hit = pool.submit(renderer.render, query, self.settings)
+                self.assertEqual(hit.result(timeout=2)[0], 'image/png')
+            finally:
+                release.set()
+            self.assertEqual(first.result(), second.result())
+        self.assertEqual(len(draws), 1)
+
     def test_unknown_data_is_json_null(self):
         _, data = self.render(dict(self.params,start=str(self.end-36000),end=str(self.end-30000)))
         self.assertTrue(all(value is None for value in json.loads(data)['statistics'].values()))

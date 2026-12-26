@@ -178,11 +178,11 @@ def restore_records(root, manifest, backup):
             target.unlink(missing_ok=True)
 
 
-def check_config():
+def check_config(config):
     executable = shutil.which('smokeping')
     if not executable:
         raise RuntimeError('smokeping is not on PATH. Install the Ubuntu package first, or explicitly use --skip-config-check.')
-    result = subprocess.run([executable, '--check'], capture_output=True, text=True)
+    result = subprocess.run([executable, '--check', f'--config={config}'], capture_output=True, text=True)
     if result.returncode:
         raise RuntimeError('SmokePing configuration check failed:\n'+(result.stderr or result.stdout).strip())
 
@@ -228,7 +228,7 @@ def install(args):
                 os.chown(cache, account.pw_uid, account.pw_gid)
                 check_renderer(getattr(args, 'smokeping_config', '/etc/smokeping/config'))
         if not args.skip_config_check:
-            check_config()
+            check_config(getattr(args, 'smokeping_config', '/etc/smokeping/config'))
     except Exception:
         restore_records(root, manifest, backup)
         print(f'Installation failed; the previous files were restored. Backup: {backup}', file=sys.stderr)
@@ -268,7 +268,7 @@ def main():
     installing.add_argument('--assets-url', default='/smokeping/atlas')
     installing.add_argument('--with-renderer', action='store_true', help='Install the optional themed PNG CGI endpoint')
     installing.add_argument('--renderer-url', default='/smokeping/atlas-graph.cgi')
-    installing.add_argument('--smokeping-config', default='/etc/smokeping/config', help='Full SmokePing configuration for the renderer')
+    installing.add_argument('--smokeping-config', default='/etc/smokeping/config', help='Full SmokePing configuration for validation and the renderer')
     installing.add_argument('--skip-config-check', action='store_true')
     restoring = commands.add_parser('restore', help='Restore a backup printed by the installer')
     restoring.add_argument('backup_id')

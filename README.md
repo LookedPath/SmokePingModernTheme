@@ -115,7 +115,17 @@ python3 tools/install.py install --help
 
 ## Updates and rollback
 
-To update, extract the latest release and run the installer again with the same options, then reload SmokePing and refresh the browser. Keep `--with-renderer` if you use themed graphs.
+You can update v1.1.0 in place. Leave the existing installation and RRD files in place. Extract the new release into a fresh directory and run the following from that directory for a standard installation with themed graphs.
+
+```sh
+sudo python3 tools/install.py install --with-renderer --dry-run
+sudo python3 tools/install.py install --with-renderer
+sudo systemctl reload smokeping
+```
+
+For a layout-only installation, omit `--with-renderer` from both commands. Repeat any custom `--presentation`, `--smokeping-config`, `--assets-url` and `--renderer-url` options on both commands. The installer uses the supplied full configuration for `smokeping --check`. The dry run previews file changes only.
+
+Save the **new backup ID** to return to the version you just replaced. The installer replaces managed files, including the generated Apache mapping when using the renderer. Preserve any local edits separately and check your access rules before reloading Apache. No web-server mapping change is required for unchanged URLs. Reload persistent CGI workers if used, refresh the browser and verify a target and its history graphs.
 
 To restore a previous installation, replace `BACKUP_ID` with the ID printed by the installer:
 

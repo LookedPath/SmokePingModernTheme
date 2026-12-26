@@ -7,7 +7,11 @@
   for (const template of document.querySelectorAll('template[data-atlas-graphs]')) {
     const content = template.content;
     for (const image of content.querySelectorAll('img[src]')) {
-      image.dataset.atlasNativeSrc = new URL(image.getAttribute('src'), document.baseURI).href;
+      try {
+        image.dataset.atlasNativeSrc = new URL(image.getAttribute('src'), document.baseURI).href;
+      } catch {
+        continue; // Leave an invalid native URL alone and process the remaining images.
+      }
       image.removeAttribute('src');
       if (image.hasAttribute('srcset')) {
         image.dataset.atlasNativeSrcset = image.getAttribute('srcset');

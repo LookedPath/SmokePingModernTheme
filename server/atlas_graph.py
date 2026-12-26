@@ -1,5 +1,6 @@
 #!/usr/bin/python3
 """Atlas CGI renderer. Reads configured RRDs; writes only its dedicated cache."""
+from contextlib import contextmanager, ExitStack
 import fcntl
 import hashlib
 import json
@@ -14,7 +15,8 @@ import tempfile
 import time
 from urllib.parse import parse_qs, urlencode
 
-VERSION = 'atlas-renderer-1.1.0'
+VERSION = 'atlas-renderer-1.1.1'
+CACHE_TTL = 3600
 SETTINGS = Path('/etc/smokeping/atlas/renderer.json')
 PALETTES = {
     'light': dict(back='FFFFFF', grid='E4EAF2', text='64748B', accent='2563EB', smoke='93C5FD'),
@@ -47,15 +49,38 @@ def atomic(path, data):
             os.unlink(name)
 
 
+@contextmanager
+def locked(cache, *names, shared=False):
+    """Wait for any one of a fixed set of process-wide lock files."""
+    mode = fcntl.LOCK_SH if shared else fcntl.LOCK_EX
+    with ExitStack() as stack:
+        locks = [stack.enter_context((cache / name).open('a')) for name in names]
+        deadline = time.monotonic() + 10
+        while True:
+            for lock in locks:
+                try:
+                    fcntl.flock(lock, mode | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    continue
+                yield
+                return
+            if time.monotonic() >= deadline:
+                raise RequestError('Renderer is busy; retry shortly', 503)
+            time.sleep(.05)
+
+
 def catalog(settings, cache):
     path = cache / 'catalog.json'
     # Short-lived cache also picks up changes to included configuration files.
     if path.exists() and time.time() - path.stat().st_mtime < 30:
         return json.loads(path.read_bytes())
-    data = run(['/usr/bin/perl', settings['catalog_helper'], settings['smokeping_config']])
-    parsed = json.loads(data)
-    atomic(path, data.encode())
-    return parsed
+    with locked(cache, 'catalog.lock'):
+        if path.exists() and time.time() - path.stat().st_mtime < 30:
+            return json.loads(path.read_bytes())
+        data = run(['/usr/bin/perl', settings['catalog_helper'], settings['smokeping_config']])
+        parsed = json.loads(data)
+        atomic(path, data.encode())
+        return parsed
 
 
 def integer(params, name, default, low, high):
@@ -221,61 +246,75 @@ def prune(cache, protected):
     total = 0
     for index, path in enumerate(files):
         total += path.stat().st_size
-        if path.stem != protected and (index >= 256 or total > 128*1024*1024 or time.time()-path.stat().st_mtime > 3600):
+        if path.stem != protected and (index >= 256 or total > 128*1024*1024 or time.time()-path.stat().st_mtime > CACHE_TTL):
             path.unlink(missing_ok=True)
             path.with_suffix('.json').unlink(missing_ok=True)
+
+
+def cached_graph(cache, key, spec, image):
+    # Hold a shared lock only while reading the pair, never during graphv.
+    with locked(cache, 'renderer.lock', shared=True):
+        png, data = cache / (key+'.png'), cache / (key+'.json')
+        if not png.is_file() or not data.is_file() or time.time()-png.stat().st_mtime > CACHE_TTL:
+            return None
+        saved = json.loads(data.read_bytes())
+        if any(saved.get(name) != value for name, value in spec.items()):
+            raise RequestError('Image token does not match this graph', 400)
+        if image:
+            return 'image/png', png.read_bytes()
+        saved['image_query'] = urlencode({**spec, 'format': 'png', 'token':key})
+        return 'application/json', json.dumps(saved, allow_nan=False).encode()
 
 
 def render(params, settings):
     cache = Path(settings['cache_dir'])
     if not cache.is_dir():
         raise RuntimeError('Atlas cache directory is missing')
-    # One lock bounds concurrent RRDtool work and protects paired cache publication.
-    with (cache / 'renderer.lock').open('a') as lock:
-        deadline = time.monotonic()+10
-        while True:
-            try:
-                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                break
-            except BlockingIOError:
-                if time.monotonic() >= deadline:
-                    raise RequestError('Renderer is busy; retry shortly', 503)
-                time.sleep(.05)
-        config = catalog(settings, cache)
-        spec, entry, rrd = request(params, config)
-        if 'token' in params:
-            png = cache / (params['token']+'.png')
-            data = cache / (params['token']+'.json')
-            if not png.is_file() or not data.is_file():
-                raise RequestError('Cached graph has expired; request metadata again', 404)
-            saved = json.loads(data.read_bytes())
-            if any(saved.get(key) != value for key,value in spec.items()):
-                raise RequestError('Image token does not match this graph', 400)
-            return 'image/png', png.read_bytes()
-        # RRD mmap updates can leave filesystem mtime unchanged; use its stored last update.
-        last_update = run([settings.get('rrdtool', '/usr/bin/rrdtool'), 'last', str(rrd)]).strip()
-        fingerprint = [VERSION, spec, entry, str(rrd), last_update, rrd.stat().st_mtime_ns, rrd.stat().st_size]
-        key = hashlib.sha256(json.dumps(fingerprint, sort_keys=True).encode()).hexdigest()
-        png, data = cache / (key+'.png'), cache / (key+'.json')
-        if not png.exists() or not data.exists():
-            fd, name = tempfile.mkstemp(prefix='.graph-', suffix='.png', dir=cache)
+    config = catalog(settings, cache)
+    spec, entry, rrd = request(params, config)
+    if 'token' in params:
+        result = cached_graph(cache, params['token'], spec, True)
+        if result is None:
+            raise RequestError('Cached graph has expired; request metadata again', 404)
+        return result
+
+    executable = settings.get('rrdtool', '/usr/bin/rrdtool')
+    # RRD mmap updates can leave filesystem mtime unchanged.
+    last_update = run([executable, 'last', str(rrd)]).strip()
+    fingerprint = [VERSION, spec, entry, str(rrd), last_update, rrd.stat().st_mtime_ns, rrd.stat().st_size]
+    key = hashlib.sha256(json.dumps(fingerprint, sort_keys=True).encode()).hexdigest()
+    image = params.get('format') == 'png'
+    result = cached_graph(cache, key, spec, image)
+    if result is not None:
+        return result
+
+    # Fixed stripes coalesce duplicate misses without creating unbounded lock files.
+    with locked(cache, 'key-'+key[:2]+'.lock'):
+        result = cached_graph(cache, key, spec, image)
+        if result is not None:
+            return result
+        with locked(cache, 'slot-0.lock', 'slot-1.lock'):
+            # Pruning only considers published PNGs. Other workers may be drawing.
+            fd, name = tempfile.mkstemp(prefix='.graph-', suffix='.tmp', dir=cache)
             os.close(fd)
             temporary = Path(name)
             try:
-                stdout = run(graph_command(settings.get('rrdtool', '/usr/bin/rrdtool'), temporary, spec, entry, rrd))
+                stdout = run(graph_command(executable, temporary, spec, entry, rrd))
                 result = metadata(stdout, temporary, spec, entry)
+                payload = json.dumps(result, allow_nan=False).encode()
                 os.chmod(temporary, 0o600)
-                os.replace(temporary, png)
-                atomic(data, json.dumps(result, allow_nan=False).encode())
+                with locked(cache, 'renderer.lock'):
+                    data = cache / (key+'.json')
+                    data.unlink(missing_ok=True)
+                    os.replace(temporary, cache / (key+'.png'))
+                    atomic(data, payload)
+                    prune(cache, key)
             finally:
                 temporary.unlink(missing_ok=True)
-        prune(cache, key)
-        if params.get('format', 'json') == 'png':
-            return 'image/png', png.read_bytes()
-        result = json.loads(data.read_bytes())
-        # Canonical timestamps keep PNG and metadata on precisely the same interval.
-        result['image_query'] = urlencode({**spec, 'format': 'png', 'token':key})
-        return 'application/json', json.dumps(result, allow_nan=False).encode()
+        result = cached_graph(cache, key, spec, image)
+        if result is None:
+            raise RequestError('Graph evicted; retry shortly', 503)
+        return result
 
 
 def response(status, content_type, body):

@@ -134,6 +134,35 @@ class InstallTests(unittest.TestCase):
         self.assertEqual(existing.read_text(), 'previous theme')
         self.assertFalse((self.root / 'usr/share/smokeping/www/atlas/atlas.js').exists())
 
+    def test_custom_config_is_validated_on_install(self):
+        self.args.smokeping_config = '/etc/monitor/custom.conf'
+        self.args.skip_config_check = False
+        with patch.object(installer.shutil, 'which', return_value='/usr/sbin/smokeping'), patch.object(installer.subprocess, 'run') as run:
+            run.return_value.returncode = 0
+            self.install()
+        self.assertEqual(run.call_args.args[0], ['/usr/sbin/smokeping', '--check', '--config=/etc/monitor/custom.conf'])
+
+    def test_renderer_upgrade_preserves_custom_paths_and_restores_previous_version(self):
+        self.args.with_renderer = True
+        self.args.assets_url = '/monitor/atlas'
+        self.args.renderer_url = '/monitor/graph.cgi'
+        self.args.smokeping_config = '/etc/monitor/config'
+        first = self.install()
+        cgi = self.root / installer.RENDERER.lstrip('/')
+        cgi.write_text('previous CGI')
+        template = self.root / str(installer.TEMPLATE).lstrip('/')
+        old_template = template.read_bytes()
+        upgrade = self.install()
+        self.assertNotEqual(first, upgrade)
+        self.assertIn('atlas-renderer-', cgi.read_text())
+        self.assertIn('/monitor/graph.cgi', template.read_text())
+        self.assertIn('/monitor/atlas/', template.read_text())
+        self.assertIn('/etc/monitor/config', (self.root / installer.RENDERER_CONFIG.lstrip('/')).read_text())
+        with contextlib.redirect_stdout(io.StringIO()):
+            installer.restore(argparse.Namespace(root=str(self.root), backup_id=upgrade, dry_run=False))
+        self.assertEqual(cgi.read_text(), 'previous CGI')
+        self.assertEqual(template.read_bytes(), old_template)
+
     def test_dry_run_writes_nothing(self):
         self.args.dry_run = True
         self.install()

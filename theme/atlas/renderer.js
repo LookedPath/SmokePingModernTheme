@@ -33,6 +33,15 @@ function loadGraphImage(image, url, signal) {
 }
 
 export function graphDescriptor(image, pageURL) {
+  try {
+    return parseDescriptor(image, pageURL);
+  } catch (error) {
+    if (error instanceof URIError || error instanceof TypeError) return null;
+    throw error;
+  }
+}
+
+function parseDescriptor(image, pageURL) {
   const form = image.id === 'zoom' ? document.querySelector('#range_form') : null;
   const link = image.closest('a[href]');
   const url = link ? smokePingURL(link.href, pageURL) : pageURL;
@@ -69,7 +78,6 @@ export function initGraphRenderer(pageURL) {
     document.querySelectorAll('img[data-atlas-native-src]').forEach(image => useNativeGraph(image));
     return;
   }
-  document.documentElement.dataset.atlasRendererStarted = 'true';
   const scheme = matchMedia('(prefers-color-scheme: dark)');
   const theme = () => document.documentElement.dataset.theme === 'system' ? (scheme.matches ? 'dark' : 'light') : document.documentElement.dataset.theme;
   const states = [];
@@ -88,6 +96,7 @@ export function initGraphRenderer(pageURL) {
   }
 
   function restore(state, message) {
+    state.resetZoom?.();
     state.image.loading = state.nativeLoading;
     useNativeGraph(state.image, state.native);
     state.image.removeAttribute('width');
@@ -201,12 +210,24 @@ export function initGraphRenderer(pageURL) {
 
   function setupZoom(state) {
     const form = document.querySelector('#range_form');
+    const original = state.descriptor;
+    const fields = ['start','end','epoch_start','epoch_end']
+      .map(name => form?.elements.namedItem(name)).filter(Boolean);
     let initial;
     state.surface.classList.add('atlas-renderer-navigator');
     const selection = document.createElement('div');
     selection.className = 'atlas-zoom-selection';
     selection.hidden = true;
     state.surface.append(selection);
+    // Fallback always shows the original native PNG, even after several zooms.
+    const originalValues = fields.map(field => field.value);
+    state.resetZoom = () => {
+      if (state.descriptor === original) return;
+      state.descriptor = original;
+      fields.forEach((field, index) => { field.value = originalValues[index]; });
+      initial = undefined;
+      selection.hidden = true;
+    };
     const position = event => {
       const rect = state.image.getBoundingClientRect();
       return (event.clientX - rect.left) / rect.width * state.metadata.geometry.image_width;
@@ -237,9 +258,8 @@ export function initGraphRenderer(pageURL) {
       selection.hidden = true;
       if (!range || range.end-range.start < 60) return;
       state.descriptor = {...state.descriptor, ...range};
-      for (const name of ['start','end','epoch_start','epoch_end']) {
-        const field = form?.elements.namedItem(name);
-        if (field) field.value = String(name.includes('start') ? range.start : range.end);
+      for (const field of fields) {
+        field.value = String(field.name.includes('start') ? range.start : range.end);
       }
       update(state, true);
     });
@@ -253,4 +273,5 @@ export function initGraphRenderer(pageURL) {
   const refresh = () => states.forEach(state => update(state, true));
   document.getElementById('atlas-theme')?.addEventListener('change', refresh);
   scheme.addEventListener('change', refresh);
+  document.documentElement.dataset.atlasRendererStarted = 'true';
 }

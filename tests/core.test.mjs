@@ -95,3 +95,54 @@ test('recorded total packet loss is distinct from missing probe data', () => {
   assert.equal(graphDataState({...noLatency,median_ms:0,loss_percent:0}),'latency');
   assert.equal(graphDataState({...noLatency,average_ms:20,loss_percent:50}),'latency');
 });
+
+test('a malformed graph filename falls back independently', () => {
+  const base = new URL('https://monitor.example/smokeping.cgi?target=DNS.Cloudflare');
+  assert.equal(graphDescriptor(fakeImage('100%_mini.png',base.href),base),null);
+  assert.deepEqual(graphDescriptor(fakeImage('Cloudflare_mini.png',base.href),base),{target:'DNS.Cloudflare'});
+});
+
+test('failed zoom restores native timestamps, image and subsequent requests', async t => {
+  const {initGraphRenderer} = await import('../theme/atlas/renderer.js');
+  const base = new URL('https://monitor.example/smokeping.cgi?target=Host');
+  const fields = Object.fromEntries(Object.entries({target:'Host',start:'-1h',end:'now',epoch_start:'1000',epoch_end:'4600'})
+    .map(([name,value]) => [name,{name,value}]));
+  const original = JSON.stringify(fields);
+  const form = {elements:{namedItem:name=>fields[name]}};
+  const element = () => ({style:{}, dataset:{}, classList:{add(){},remove(){}}, append(){}, after(){},
+    replaceChildren(){}, querySelector(){return null;}, closest(){return null;}, clientWidth:640});
+  const panel = element(), surface = element(), events = {};
+  const native = 'https://monitor.example/images/Host.png';
+  const image = {...element(), id:'zoom', dataset:{atlasNativeSrc:native},
+    closest:sel=>sel==='.panel'?panel:sel.startsWith('.atlas-graph')?surface:null,
+    hasAttribute:()=>true, removeAttribute(){}, setPointerCapture(){},
+    getBoundingClientRect:()=>({left:0,width:600}),
+    addEventListener:(name,fn)=>{events[name]=fn;}, removeEventListener:name=>{delete events[name];},
+    set src(url){this.url=url; queueMicrotask(()=>events.load?.());}};
+  let refresh;
+  const requests = [];
+  const globals = {location:base,devicePixelRatio:1,ResizeObserver:class {observe(){}},
+    matchMedia:()=>({addEventListener:(_,fn)=>{refresh=fn;}}),
+    document:{documentElement:{dataset:{theme:'dark'}},querySelector:sel=>sel==='#range_form'?form:{content:'/graph'},
+      querySelectorAll:()=>[image],createElement:element,getElementById:()=>null},
+    fetch:async url=>{
+      requests.push(url.searchParams.get('start'));
+      return {ok:requests.length===1,json:async()=>({image_query:'png=1',statistics:{median_ms:2},loss_legend:[],
+        geometry:{image_width:600,graph_left:0,graph_width:600,start:1000,end:4600}})};
+    }};
+  for (const [key,value] of Object.entries(globals)) {
+    const old = Object.getOwnPropertyDescriptor(globalThis,key);
+    t.after(()=>{if(old) Object.defineProperty(globalThis,key,old); else delete globalThis[key];});
+    globalThis[key]=value;
+  }
+  initGraphRenderer(base);
+  await new Promise(setImmediate);
+  events.pointerdown({button:0,clientX:100,preventDefault(){}});
+  events.pointerup({clientX:400});
+  await new Promise(setImmediate);
+  assert.equal(image.url,native);
+  assert.equal(JSON.stringify(fields),original);
+  refresh();
+  await new Promise(setImmediate);
+  assert.deepEqual(requests,['1000','1600','1000']);
+});

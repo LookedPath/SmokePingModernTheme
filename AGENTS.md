@@ -84,10 +84,10 @@ Nginx needs an exact FastCGI location for `/smokeping/atlas-graph.cgi`, using `S
 - Metrics use the same consolidated series and interval as the PNG. Resolution/consolidation can affect averages and maxima. `Last median` is the last non-missing median in the selected range, not the latest probe collection time. `Max median` is not the slowest individual ping. Graph timestamps use UTC.
 - Null latency plus average loss of exactly 100% means **No replies**, not missing measurements. Null latency with available loss means **No latency**. Fully missing latency/loss means **No data**. Zero latency is a valid numeric result. These states do not prove a host is offline.
 - `graphv` reports unzoomed geometry. Actual PNG dimensions are read from its header and used to scale geometry for 1×/2× output.
-- Inputs have bounded ranges, dimensions, scale, ping counts, and parameter counts. Width/height buckets bound cache variants. Commands have timeouts; one lock limits concurrent RRDtool generation.
+- Inputs have bounded ranges, dimensions, scale, ping counts, and parameter counts. Width/height buckets bound cache variants. Commands have timeouts; two slots limit concurrent graph generation. Key locks coalesce duplicate misses. A separate shared/exclusive lock protects cache reads and publication.
 - Cache keys include renderer version, target/slave, theme, range, size, scale, catalog entry, RRD path, and stored last-update timestamp. Do not rely only on filesystem mtime: mmap updates can leave it unchanged.
 - PNG tokens bind the exact metadata snapshot to its image, even if the RRD updates between the two requests. Validate token format and requested spec before serving cached files.
-- Prune old graph pairs on render requests: up to 256 pairs and approximately 128 MiB of PNGs, with an hour age threshold. The catalog expires after 30 seconds, including for included-config changes.
+- Reject expired pairs on read and prune on publication: up to 256 pairs and approximately 128 MiB of PNGs, with an hour age threshold. The catalog expires after 30 seconds, including for included-config changes.
 - Bump the renderer version when graph generation or cached metadata semantics change. Frontend-only changes receive a new installer asset hash automatically.
 
 ## Regressions to preserve

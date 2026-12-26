@@ -4,7 +4,7 @@ from pathlib import Path
 import tarfile
 
 root = Path(__file__).resolve().parents[1]
-output = root / 'dist/smokeping-atlas-1.1.0.tar.gz'
+output = root / 'dist/smokeping-atlas-1.1.1.tar.gz'
 output.parent.mkdir(exist_ok=True)
 with tarfile.open(output, 'w:gz') as archive:
     for name in ('theme', 'server', 'tools/install.py', 'README.md', 'LICENSE', 'docs/screenshots'):
